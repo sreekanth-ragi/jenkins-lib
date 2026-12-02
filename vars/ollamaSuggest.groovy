@@ -20,6 +20,8 @@
  *   diagnostics (String, from collectDiagnostics)
  *   error       (String, the Jenkins error message)
  *   timeoutSec  (default 180)
+ *   numCtx      (default 16384) Ollama context window; its default (2-4k tokens)
+ *               silently cuts off long diagnostics.
  *
  * Returns a Map: root_cause, explanation, fix_commands (List<String>),
  * values_changes, retry_recommended, confidence, raw (model text).
@@ -30,6 +32,7 @@ def call(Map cfg) {
     String ns        = cfg.namespace
     String release   = cfg.release
     int timeoutSec   = (cfg.timeoutSec ?: 180) as int
+    int numCtx       = (cfg.numCtx ?: 16384) as int
 
     String prompt = """You are a senior SRE helping debug a failed Helm deployment run by Jenkins on Kubernetes.
 
@@ -37,7 +40,8 @@ Release: ${release}
 Namespace: ${ns}
 Jenkins error: ${cfg.error}
 
-Diagnostics (helm output, helm status/history, pods, events, pod describe and logs):
+Diagnostics (helm output, helm status/history, pods, events, pod describe and logs,
+PVCs, the cluster's existing StorageClasses and nodes, and the values.yaml used):
 -----
 ${cfg.diagnostics}
 -----
@@ -56,6 +60,21 @@ Rules for fix_commands:
 - No shell operators (; && || | > < backticks \$()).
 - Never delete namespaces, PVs, PVCs or CRDs.
 - If the real fix is a values.yaml or code change, leave fix_commands empty and describe it in values_changes.
+- Never use placeholders such as your-provisioner, <name>, example or REPLACE_ME. Use only names that
+  appear in the diagnostics. If you would need a value you cannot see, leave fix_commands empty and say
+  what is missing in the explanation.
+
+How to choose a fix:
+- Prefer pointing the release at resources that ALREADY EXIST in the cluster over creating new ones.
+  Example: if a PVC references a StorageClass that is missing, check the "storage classes" section and
+  tell the user to set the chart's storageClass value (use the exact key path from the values.yaml
+  section) to an existing class, preferring the one marked (default). Do not create a StorageClass.
+- Do not put helm upgrade/install in fix_commands: the pipeline re-runs the deploy with values.yaml
+  after the fix, so --set overrides would be lost. Put value changes in values_changes.
+- Do not create or modify cluster-scoped resources (StorageClass, PersistentVolume, Namespace,
+  ClusterRole, ClusterRoleBinding, CRD, Node).
+- A wrong value in values.yaml is fixed in values_changes as the exact YAML to change, e.g.
+  "primary.persistence.storageClass: rook-ceph-block".
 """
 
     def body = [
@@ -63,7 +82,7 @@ Rules for fix_commands:
         prompt : prompt,
         stream : false,
         format : 'json',
-        options: [temperature: 0.2]
+        options: [temperature: 0.2, num_ctx: numCtx]
     ]
 
     String reqJson = groovy.json.JsonOutput.toJson(body)
@@ -129,12 +148,13 @@ Rules for fix_commands:
 
 /**
  * Gather context from the cluster. Every command is allowed to fail.
- * cfg: namespace, release, logFile (helm output file), maxChars (default 12000)
+ * cfg: namespace, release, logFile (helm output file), valuesFile (default values.yaml),
+ *      maxChars (default 16000)
  */
 def collectDiagnostics(Map cfg) {
-    int maxChars = (cfg.maxChars ?: 12000) as int
+    int maxChars = (cfg.maxChars ?: 16000) as int
     String out
-    withEnv(["DIAG_NS=${cfg.namespace}", "DIAG_RELEASE=${cfg.release}", "DIAG_LOG=${cfg.logFile ?: 'helm-deploy.log'}"]) {
+    withEnv(["DIAG_NS=${cfg.namespace}", "DIAG_RELEASE=${cfg.release}", "DIAG_LOG=${cfg.logFile ?: 'helm-deploy.log'}", "DIAG_VALUES=${cfg.valuesFile ?: 'values.yaml'}"]) {
         out = sh(returnStdout: true, script: '''
             set +e +x
             mkdir -p .ollama
@@ -160,6 +180,20 @@ def collectDiagnostics(Map cfg) {
               echo; echo "=== previous logs $p ==="
               kubectl logs "$p" -n "$DIAG_NS" --all-containers --previous --tail=30 2>&1
             done
+            # Kept near the end: if the text is truncated, the start is cut, not this.
+            echo; echo "=== PVCs in namespace ==="
+            kubectl get pvc -n "$DIAG_NS" 2>&1
+            for c in $(kubectl get pvc -n "$DIAG_NS" --no-headers 2>/dev/null | awk '$2!="Bound" {print $1}' | head -n 3); do
+              echo; echo "=== describe pvc $c (tail) ==="
+              kubectl describe pvc "$c" -n "$DIAG_NS" 2>&1 | tail -n 20
+            done
+            echo; echo "=== storage classes that exist in the cluster ==="
+            kubectl get storageclass 2>&1
+            echo; echo "=== nodes ==="
+            kubectl get nodes -o wide 2>&1
+            echo; echo "=== $DIAG_VALUES used for this deploy (secrets redacted, first 150 lines) ==="
+            sed -E 's/^([[:space:]]*[A-Za-z0-9_-]*([Pp]assword|[Ss]ecret|[Tt]oken|[Aa]pi[Kk]ey)[A-Za-z0-9_-]*:[[:space:]]*).+$/\\1<redacted>/' \
+                "$DIAG_VALUES" 2>/dev/null | head -n 150 || echo "(no values file)"
             } 2>&1 | tee .ollama/diagnostics.txt
             true
         ''')

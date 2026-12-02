@@ -93,6 +93,12 @@ List validateCommands(String text) {
             line =~ /--all-namespaces|\s-A(\s|$)/) {
             error "Refusing to run '${line}': destructive or cluster-wide command."
         }
+        if (line =~ /(?i)\b(create|apply|patch|edit|replace|delete|label|annotate)\s+(storageclass(es)?|sc|clusterroles?|clusterrolebindings?|nodes?|no|namespaces?|ns|pv|persistentvolumes?|crds?|customresourcedefinitions?)\b/) {
+            error "Refusing to run '${line}': changes a cluster-scoped resource. Fix values.yaml instead."
+        }
+        if (line =~ /(?i)\byour[-_]|\bREPLACE|\bexample\b|\bplaceholder\b|\bxxx\b|\bchangeme\b/) {
+            error "Refusing to run '${line}': it contains placeholder text. Edit it to real values first."
+        }
         out << line
     }
     return out
