@@ -1,16 +1,15 @@
-//
 // Collects failure context from the cluster, sends it to Ollama and returns a
 // structured suggestion. It never runs anything the model says: that is left to
 // aiAssistedDeploy, after a human accepts.
 //
-// Requires: Pipeline Utility Steps plugin (readJSON), curl, kubectl and helm in
-// the build container.
+// Requires: curl, kubectl and helm in the build container. No extra plugins:
+// JSON is parsed with JsonSlurperClassic (fine in a trusted global library).
 //
 // All files under .ollama/ are written by `sh` (i.e. inside the build container,
 // as its user), never by writeFile/writeJSON. On Kubernetes pod agents those
 // steps write as the jnlp container's user, which cannot write into a directory
 // that `sh` created as root -> AccessDeniedException.
- 
+
 /**
  * Ask Ollama for a suggestion.
  *
@@ -31,18 +30,18 @@ def call(Map cfg) {
     String ns        = cfg.namespace
     String release   = cfg.release
     int timeoutSec   = (cfg.timeoutSec ?: 180) as int
- 
+
     String prompt = """You are a senior SRE helping debug a failed Helm deployment run by Jenkins on Kubernetes.
- 
+
 Release: ${release}
 Namespace: ${ns}
 Jenkins error: ${cfg.error}
- 
+
 Diagnostics (helm output, helm status/history, pods, events, pod describe and logs):
 -----
 ${cfg.diagnostics}
 -----
- 
+
 Respond ONLY with a JSON object of this exact shape:
 {
   "root_cause": "one sentence",
@@ -58,7 +57,7 @@ Rules for fix_commands:
 - Never delete namespaces, PVs, PVCs or CRDs.
 - If the real fix is a values.yaml or code change, leave fix_commands empty and describe it in values_changes.
 """
- 
+
     def body = [
         model  : model,
         prompt : prompt,
@@ -66,9 +65,9 @@ Rules for fix_commands:
         format : 'json',
         options: [temperature: 0.2]
     ]
- 
+
     String reqJson = groovy.json.JsonOutput.toJson(body)
- 
+
     // The request JSON is passed through an env var and written by sh, and the
     // response comes back on stdout, so the jnlp user never touches .ollama/.
     String respText
@@ -89,16 +88,20 @@ Rules for fix_commands:
             fi
         ''').trim()
     }
- 
+
     if (!respText || respText.startsWith('__OLLAMA_CURL_FAILED__')) {
         return fallback("Could not reach Ollama at ${ollamaUrl} (${respText ?: 'empty response'}). Check the ollama Service/Endpoints and that model '${model}' is pulled.")
     }
- 
-    def resp = readJSON text: respText
+
+    Map resp = parseJson(respText)
+    if (resp == null) {
+        return fallback("Ollama returned something that is not JSON: ${respText.take(300)}")
+    }
     String text = (resp.response ?: '').toString()
- 
+
     try {
-        def s = readJSON text: text
+        Map s = parseJson(text)
+        if (s == null) { throw new IllegalArgumentException('not a JSON object') }
         List cmds = []
         if (s.fix_commands) {
             for (int i = 0; i < s.fix_commands.size(); i++) {
@@ -123,7 +126,7 @@ Rules for fix_commands:
         return f
     }
 }
- 
+
 /**
  * Gather context from the cluster. Every command is allowed to fail.
  * cfg: namespace, release, logFile (helm output file), maxChars (default 12000)
@@ -166,7 +169,7 @@ def collectDiagnostics(Map cfg) {
     }
     return out
 }
- 
+
 /** Print a suggestion to the console in a readable block. */
 def printSuggestion(Map s) {
     String cmds = '    (none)'
@@ -180,21 +183,34 @@ def printSuggestion(Map s) {
 Root cause : ${s.root_cause}
 Confidence : ${s.confidence}
 Retry      : ${s.retry_recommended ? 'recommended' : 'not recommended'}
- 
+
 Explanation:
 ${s.explanation}
- 
+
 Suggested commands (NOT run until you accept):
 ${cmds}
- 
+
 values.yaml / chart changes:
 ${s.values_changes ?: '(none)'}
 =====================================================================
 """
 }
- 
+
+/**
+ * Parse JSON into plain (serializable) HashMap/ArrayList. Returns null if the text
+ * is not a JSON object. @NonCPS because the slurper is not CPS-serializable.
+ */
+@NonCPS
+Map parseJson(String text) {
+    try {
+        def o = new groovy.json.JsonSlurperClassic().parseText(text ?: '')
+        return (o instanceof Map) ? (Map) o : null
+    } catch (Exception e) {
+        return null
+    }
+}
+
 Map fallback(String msg) {
     return [root_cause: msg, explanation: '', fix_commands: [], values_changes: '',
             retry_recommended: false, confidence: 'none', raw: '']
 }
- 
