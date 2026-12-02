@@ -23,7 +23,7 @@
  */
 def call(Map cfg) {
     String ollamaUrl = (cfg.ollamaUrl ?: 'http://10.109.136.197:11434').replaceAll('/+$', '')
-    String model     = cfg.model ?: 'llama3.2'
+    String model     = cfg.model ?: 'qwen2.5-coder:7b'
     String ns        = cfg.namespace
     String release   = cfg.release
     int timeoutSec   = (cfg.timeoutSec ?: 180) as int
