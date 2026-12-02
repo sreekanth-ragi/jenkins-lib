@@ -1,8 +1,11 @@
-// Runs a deploy closure. If it fails: collect diagnostics, ask Ollama, print the
-// suggestion, then pause on an input step:
-//   Accept -> run the (reviewed, editable) kubectl/helm commands, then retry the deploy
+// vars/aiDeployer.groovy  (put this in the jenkins-lib shared library)
+//
+// Runs a deploy closure. If it fails: collect diagnostics, ask Ollama AND Gemini
+// the same question (llmSuggest), print both answers and a comparison, then
+// pause on an input step:
+//   Accept -> run the chosen suggestion's commands (or your own), then retry
 //   Abort  -> Reject: the build fails
-// Nothing the model suggests is ever run without that human Accept.
+// Nothing a model suggests is ever run without that human Accept.
 
 import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
 
@@ -23,57 +26,88 @@ def call(Map cfg = [:], Closure deployBody) {
         } catch (err) {
             echo "Deployment attempt ${attempt}/${maxAttempts} failed: ${err}"
 
-            String diag = ollamaSuggest.collectDiagnostics(namespace: ns, release: release, logFile: logFile)
-            Map s = ollamaSuggest(
-                ollamaUrl  : cfg.ollamaUrl,
-                model      : cfg.model,
+            String diag = llmSuggest.collectDiagnostics(namespace: ns, release: release, logFile: logFile,
+                                                         valuesFile: cfg.valuesFile ?: 'values.yaml')
+            Map r = llmSuggest(
                 namespace  : ns,
                 release    : release,
                 diagnostics: diag,
-                error      : err.toString()
+                error      : err.toString(),
+                ollamaUrl  : cfg.ollamaUrl,
+                ollamaModel: cfg.containsKey('ollamaModel') ? cfg.ollamaModel : cfg.model,
+                geminiModel: cfg.geminiModel,
+                geminiCredentialsId: cfg.geminiCredentialsId ?: 'apikey_gemini'
             )
-            ollamaSuggest.printSuggestion(s)
-            archiveArtifacts allowEmptyArchive: true, artifacts: ".ollama/*, ${logFile}"
-            currentBuild.description = "AI: ${s.root_cause}".take(250)
+            Map o = r.ollama
+            Map g = r.gemini
+            llmSuggest.printComparison(r)
+            archiveArtifacts allowEmptyArchive: true,
+                             artifacts: ".llm/*.json, .llm/diagnostics.txt, ${logFile}"
+            currentBuild.description = "Ollama: ${o.root_cause} | Gemini: ${g.root_cause}".take(400)
 
             if (attempt == maxAttempts) {
-                error "Deployment failed after ${maxAttempts} attempt(s). AI root cause: ${s.root_cause}"
+                error "Deployment failed after ${maxAttempts} attempt(s). See the Ollama and Gemini suggestions above."
             }
 
             // ---- Accept / Reject ----
-            String reviewed
+            Map answer
             try {
                 timeout(time: approvalMin, unit: 'MINUTES') {
-                    reviewed = input(
+                    answer = input(
                         id: "AiFix${attempt}",
-                        message: "Deploy of '${release}' failed. AI root cause: ${s.root_cause}\n" +
-                                 "Accept = run the commands below, then retry the deploy.\n" +
-                                 "Abort = Reject the suggestion and fail the build.",
+                        message: "Deploy of '${release}' failed.\n" +
+                                 "Ollama: ${o.root_cause}\n" +
+                                 "Gemini: ${g.root_cause}\n" +
+                                 "Accept = run the chosen commands, then retry the deploy. Abort = Reject and fail the build.",
                         ok: 'Accept',
                         parameters: [
-                            text(name: 'FIX_COMMANDS',
-                                 defaultValue: s.fix_commands.join('\n'),
-                                 description: 'Review or edit before accepting. One kubectl/helm command per line. ' +
-                                              'Clear it to retry without running anything.')
+                            choice(name: 'USE_SUGGESTION',
+                                   choices: ['Ollama', 'Gemini', 'Custom (commands below)', 'None (just retry)'],
+                                   description: "Ollama commands: ${summary(o.fix_commands)}\n" +
+                                                "Gemini commands: ${summary(g.fix_commands)}"),
+                            text(name: 'CUSTOM_COMMANDS',
+                                 defaultValue: combinedTemplate(o, g),
+                                 description: 'Used only with "Custom". One kubectl/helm command per line; lines starting with # are ignored.')
                         ]
                     )
                 }
             } catch (FlowInterruptedException rejected) {
                 currentBuild.result = 'FAILURE'
-                error "AI suggestion rejected (or approval timed out after ${approvalMin} min). Failing the build."
+                error "AI suggestions rejected (or approval timed out after ${approvalMin} min). Failing the build."
             }
 
-            List cmds = validateCommands(reviewed ?: '')
+            String pick = answer.USE_SUGGESTION
+            String chosen = ''
+            if (pick == 'Ollama')      { chosen = o.fix_commands.join('\n') }
+            else if (pick == 'Gemini') { chosen = g.fix_commands.join('\n') }
+            else if (pick.startsWith('Custom')) { chosen = answer.CUSTOM_COMMANDS ?: '' }
+            echo "Accepted: ${pick}"
+            currentBuild.description = "${currentBuild.description} | accepted: ${pick}".take(500)
+
+            List cmds = validateCommands(chosen)
             if (cmds) {
-                echo "Accepted. Running ${cmds.size()} reviewed command(s) before retrying."
+                echo "Running ${cmds.size()} reviewed command(s) before retrying."
                 for (int i = 0; i < cmds.size(); i++) {
                     sh cmds[i]
                 }
             } else {
-                echo 'Accepted with no commands. Retrying the deploy as-is.'
+                echo 'No commands to run. Retrying the deploy as-is (if the fix is a values.yaml change, Reject and edit values.yaml instead).'
             }
         }
     }
+}
+
+String summary(List cmds) {
+    return cmds ? cmds.join(' ; ') : '(none, see values.yaml changes)'
+}
+
+/** Pre-fill for the Custom box: both suggestions, commented by source. */
+String combinedTemplate(Map o, Map g) {
+    List lines = ['# Ollama suggestion (uncomment to use):']
+    for (int i = 0; i < o.fix_commands.size(); i++) { lines << "# ${o.fix_commands[i]}" }
+    lines << '# Gemini suggestion (uncomment to use):'
+    for (int i = 0; i < g.fix_commands.size(); i++) { lines << "# ${g.fix_commands[i]}" }
+    return lines.join('\n')
 }
 
 /**
