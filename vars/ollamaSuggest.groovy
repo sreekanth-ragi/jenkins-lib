@@ -1,0 +1,187 @@
+// vars/ollamaSuggest.groovy  (put this in the jenkins-lib shared library)
+//
+// Collects failure context from the cluster, sends it to Ollama and returns a
+// structured suggestion. It never runs anything the model says: that is left to
+// aiAssistedDeploy, after a human accepts.
+//
+// Requires: Pipeline Utility Steps plugin (readJSON / writeJSON), curl, kubectl
+// and helm on the agent.
+
+/**
+ * Ask Ollama for a suggestion.
+ *
+ * cfg keys:
+ *   ollamaUrl   (default http://10.109.136.197:11434)
+ *   model       (default llama3.2)
+ *   namespace, release
+ *   diagnostics (String, from collectDiagnostics)
+ *   error       (String, the Jenkins error message)
+ *   timeoutSec  (default 180)
+ *
+ * Returns a Map: root_cause, explanation, fix_commands (List<String>),
+ * values_changes, retry_recommended, confidence, raw (model text).
+ */
+def call(Map cfg) {
+    String ollamaUrl = (cfg.ollamaUrl ?: 'http://10.109.136.197:11434').replaceAll('/+$', '')
+    String model     = cfg.model ?: 'llama3.2'
+    String ns        = cfg.namespace
+    String release   = cfg.release
+    int timeoutSec   = (cfg.timeoutSec ?: 180) as int
+
+    String prompt = """You are a senior SRE helping debug a failed Helm deployment run by Jenkins on Kubernetes.
+
+Release: ${release}
+Namespace: ${ns}
+Jenkins error: ${cfg.error}
+
+Diagnostics (helm output, helm status/history, pods, events, pod describe and logs):
+-----
+${cfg.diagnostics}
+-----
+
+Respond ONLY with a JSON object of this exact shape:
+{
+  "root_cause": "one sentence",
+  "explanation": "short explanation that cites the evidence above",
+  "fix_commands": ["kubectl ...", "helm ..."],
+  "values_changes": "changes needed in values.yaml or the chart, or empty string",
+  "retry_recommended": true,
+  "confidence": "low | medium | high"
+}
+Rules for fix_commands:
+- Only kubectl or helm commands, one per item, non-interactive, always with -n ${ns}.
+- No shell operators (; && || | > < backticks \$()).
+- Never delete namespaces, PVs, PVCs or CRDs.
+- If the real fix is a values.yaml or code change, leave fix_commands empty and describe it in values_changes.
+"""
+
+    def body = [
+        model  : model,
+        prompt : prompt,
+        stream : false,
+        format : 'json',
+        options: [temperature: 0.2]
+    ]
+
+    sh 'mkdir -p .ollama && rm -f .ollama/response.json'
+    writeJSON file: '.ollama/request.json', json: body
+
+    int rc
+    withEnv(["OLLAMA_URL=${ollamaUrl}", "OLLAMA_TIMEOUT=${timeoutSec}"]) {
+        rc = sh(returnStatus: true, script: '''
+            set +x
+            curl -sS --fail --max-time "$OLLAMA_TIMEOUT" \
+                 -H 'Content-Type: application/json' \
+                 --data @.ollama/request.json \
+                 -o .ollama/response.json \
+                 "$OLLAMA_URL/api/generate"
+        ''')
+    }
+
+    if (rc != 0 || !fileExists('.ollama/response.json')) {
+        return fallback("Could not reach Ollama at ${ollamaUrl} (curl exit ${rc}). Check the ollama Service/Endpoints and that model '${model}' is pulled.")
+    }
+
+    def resp = readJSON file: '.ollama/response.json'
+    String text = (resp.response ?: '').toString()
+    writeFile file: '.ollama/suggestion.txt', text: text
+
+    try {
+        def s = readJSON text: text
+        List cmds = []
+        if (s.fix_commands) {
+            for (int i = 0; i < s.fix_commands.size(); i++) {
+                String c = s.fix_commands[i]?.toString()?.trim()
+                if (c) { cmds << c }
+            }
+        }
+        return [
+            root_cause       : (s.root_cause ?: 'n/a').toString(),
+            explanation      : (s.explanation ?: '').toString(),
+            fix_commands     : cmds,
+            values_changes   : (s.values_changes ?: '').toString(),
+            retry_recommended: s.retry_recommended == true,
+            confidence       : (s.confidence ?: 'unknown').toString(),
+            raw              : text
+        ]
+    } catch (e) {
+        // Model did not return valid JSON: still show what it said.
+        def f = fallback('Model reply was not valid JSON, showing it as-is.')
+        f.explanation = text
+        f.raw = text
+        return f
+    }
+}
+
+/**
+ * Gather context from the cluster. Every command is allowed to fail.
+ * cfg: namespace, release, logFile (helm output file), maxChars (default 12000)
+ */
+def collectDiagnostics(Map cfg) {
+    int maxChars = (cfg.maxChars ?: 12000) as int
+    String out
+    withEnv(["DIAG_NS=${cfg.namespace}", "DIAG_RELEASE=${cfg.release}", "DIAG_LOG=${cfg.logFile ?: 'helm-deploy.log'}"]) {
+        out = sh(returnStdout: true, script: '''
+            set +e +x
+            echo "=== helm output (last 80 lines) ==="
+            tail -n 80 "$DIAG_LOG" 2>/dev/null || echo "(no helm log file)"
+            echo; echo "=== helm status ==="
+            helm status "$DIAG_RELEASE" -n "$DIAG_NS" 2>&1 | head -n 40
+            echo; echo "=== helm history ==="
+            helm history "$DIAG_RELEASE" -n "$DIAG_NS" --max 5 2>&1
+            echo; echo "=== pods ==="
+            kubectl get pods -n "$DIAG_NS" -o wide 2>&1
+            echo; echo "=== recent events ==="
+            kubectl get events -n "$DIAG_NS" --sort-by=.lastTimestamp 2>&1 | tail -n 40
+            # Pods that are not Running/Completed, or not fully ready (max 3)
+            for p in $(kubectl get pods -n "$DIAG_NS" --no-headers 2>/dev/null \
+                        | awk '{split($2,a,"/"); if (($3!="Running" && $3!="Completed") || ($3=="Running" && a[1]!=a[2])) print $1}' \
+                        | head -n 3); do
+              echo; echo "=== describe pod $p (tail) ==="
+              kubectl describe pod "$p" -n "$DIAG_NS" 2>&1 | tail -n 40
+              echo; echo "=== logs $p ==="
+              kubectl logs "$p" -n "$DIAG_NS" --all-containers --tail=50 2>&1
+              echo; echo "=== previous logs $p ==="
+              kubectl logs "$p" -n "$DIAG_NS" --all-containers --previous --tail=30 2>&1
+            done
+            true
+        ''')
+    }
+    if (out.length() > maxChars) {
+        out = '...(truncated)...\n' + out.substring(out.length() - maxChars)
+    }
+    sh 'mkdir -p .ollama'
+    writeFile file: '.ollama/diagnostics.txt', text: out
+    return out
+}
+
+/** Print a suggestion to the console in a readable block. */
+def printSuggestion(Map s) {
+    String cmds = '    (none)'
+    if (s.fix_commands) {
+        List lines = []
+        for (int i = 0; i < s.fix_commands.size(); i++) { lines << "    \$ ${s.fix_commands[i]}" }
+        cmds = lines.join('\n')
+    }
+    echo """
+================= AI DEPLOYMENT SUGGESTION (Ollama) =================
+Root cause : ${s.root_cause}
+Confidence : ${s.confidence}
+Retry      : ${s.retry_recommended ? 'recommended' : 'not recommended'}
+
+Explanation:
+${s.explanation}
+
+Suggested commands (NOT run until you accept):
+${cmds}
+
+values.yaml / chart changes:
+${s.values_changes ?: '(none)'}
+=====================================================================
+"""
+}
+
+Map fallback(String msg) {
+    return [root_cause: msg, explanation: '', fix_commands: [], values_changes: '',
+            retry_recommended: false, confidence: 'none', raw: '']
+}
