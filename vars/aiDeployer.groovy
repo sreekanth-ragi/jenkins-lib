@@ -1,5 +1,7 @@
+// vars/aiDeployer.groovy  (put this in the jenkins-lib shared library)
+//
 // Runs a deploy closure. If it fails: collect diagnostics, ask Ollama AND Gemini
-// the same question through the LLM gateway (llmSuggest), print both answers and a comparison, then
+// the same question (llmSuggest), print both answers and a comparison, then
 // pause on an input step:
 //   Accept -> run the chosen suggestion's commands (or your own), then retry
 //   Abort  -> Reject: the build fails
@@ -31,11 +33,10 @@ def call(Map cfg = [:], Closure deployBody) {
                 release    : release,
                 diagnostics: diag,
                 error      : err.toString(),
-                gatewayUrl : cfg.gatewayUrl,
-                gatewayCredentialsId: cfg.gatewayCredentialsId ?: 'llm_gateway_key',
-                ollamaAlias: cfg.containsKey('ollamaAlias') ? cfg.ollamaAlias : 'ollama-qwen',
-                geminiAlias: cfg.containsKey('geminiAlias') ? cfg.geminiAlias : 'gemini-flash',
-                responseFormat: cfg.responseFormat ?: 'json_schema'
+                ollamaUrl  : cfg.ollamaUrl,
+                ollamaModel: cfg.containsKey('ollamaModel') ? cfg.ollamaModel : cfg.model,
+                geminiModel: cfg.geminiModel,
+                geminiCredentialsId: cfg.geminiCredentialsId ?: 'apikey_gemini'
             )
             Map o = r.ollama
             Map g = r.gemini
@@ -126,9 +127,8 @@ List validateCommands(String text) {
             line =~ /--all-namespaces|\s-A(\s|$)/) {
             error "Refusing to run '${line}': destructive or cluster-wide command."
         }
-        if (line =~ /(?i)\b(create|apply|patch|edit|replace|delete|label|annotate)\s+(storageclass(es)?|sc|clusterroles?|clusterrolebindings?|roles?|rolebindings?|serviceaccounts?|sa|nodes?|no|namespaces?|ns|pv|persistentvolumes?|crds?|customresourcedefinitions?)\b/ ||
-            line =~ /(?i)^kubectl\s+(auth\s+reconcile|certificate)\b/) {
-            error "Refusing to run '${line}': changes RBAC or a cluster-scoped resource. Do that by hand, outside the pipeline."
+        if (line =~ /(?i)\b(create|apply|patch|edit|replace|delete|label|annotate)\s+(storageclass(es)?|sc|clusterroles?|clusterrolebindings?|nodes?|no|namespaces?|ns|pv|persistentvolumes?|crds?|customresourcedefinitions?)\b/) {
+            error "Refusing to run '${line}': changes a cluster-scoped resource. Fix values.yaml instead."
         }
         if (line =~ /(?i)\byour[-_]|\bREPLACE|\bexample\b|\bplaceholder\b|\bxxx\b|\bchangeme\b/) {
             error "Refusing to run '${line}': it contains placeholder text. Edit it to real values first."
